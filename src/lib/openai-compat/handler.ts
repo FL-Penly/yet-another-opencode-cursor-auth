@@ -43,6 +43,7 @@ import {
   findSessionIdInMessages,
   makeToolCallId,
   selectCallBase,
+  sendToolResultsToCursor,
   type SessionLike,
 } from "../session-reuse";
 
@@ -475,10 +476,10 @@ async function streamChatCompletionWithSessionReuse(params: StreamParams): Promi
   let pendingEditToolCall: string | null = null;
   let accumulatedContent = "";
 
-  // ARCHITECTURAL NOTE: We always start fresh requests when tool results arrive.
-  // See session-reuse.ts for detailed explanation of why true session reuse isn't possible.
-  // The session infrastructure below is retained for internal read handling and future improvements.
-  
+  // ARCHITECTURAL NOTE: We attempt to resume via bidiAppend when tool results arrive.
+  // Falls back to a fresh request if the session is gone or resume fails.
+  // See session-reuse.ts for protocol background.
+
   const existingSessionId = findSessionIdInMessages(messages);
   const toolMessages = collectToolMessages(messages);
 
@@ -489,20 +490,40 @@ async function streamChatCompletionWithSessionReuse(params: StreamParams): Promi
 
   let sessionId = existingSessionId ?? createSessionId();
   let session = existingSessionId ? sessionMap.get(existingSessionId) : undefined;
-  
+
   log(`[Session Reuse] sessionId=${sessionId}, session found=${!!session}, sessionMap.size=${sessionMap.size}`);
 
-  // IMPORTANT: bidiAppend tool results don't trigger server continuation - start fresh request instead
+  // Try to resume the existing session by sending tool results via bidiAppend.
+  // If sendToolResultsToCursor returns false (no matching pending execs), fall back to fresh start.
   if (toolMessages.length > 0 && session) {
-    log(`[Session Reuse] Tool messages present - closing old session ${sessionId} and starting fresh`);
+    log(`[Session Reuse] Tool messages present - attempting to send results to existing session ${sessionId}`);
+    let resumed = false;
     try {
-      await session.iterator.return?.();
+      resumed = await sendToolResultsToCursor(session, toolMessages);
+      if (resumed) {
+        log(`[Session Reuse] Tool results sent successfully via bidiAppend, resuming session ${sessionId}`);
+        try {
+          await session.client.sendResumeAction?.();
+        } catch (resumeErr: unknown) {
+          log("[Session Reuse] sendResumeAction failed:", resumeErr);
+          resumed = false;
+        }
+      }
     } catch (err: unknown) {
-      log("[Session Reuse] Failed to close prior session iterator:", err);
+      log("[Session Reuse] sendToolResultsToCursor threw:", err);
+      resumed = false;
     }
-    sessionMap.delete(sessionId);
-    session = undefined;
-    sessionId = createSessionId();
+    if (!resumed) {
+      log(`[Session Reuse] Resume failed - closing old session ${sessionId} and starting fresh`);
+      try {
+        await session.iterator.return?.();
+      } catch (err: unknown) {
+        log("[Session Reuse] Failed to close prior session iterator:", err);
+      }
+      sessionMap.delete(sessionId);
+      session = undefined;
+      sessionId = createSessionId();
+    }
   }
 
   if (!session) {
